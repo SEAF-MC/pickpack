@@ -1,31 +1,68 @@
 name: Build
+
 on:
   push:
     branches:
       - "master"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
-    container:
-      image: gradle:8-jdk17
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Set up JDK
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           java-version: '17'
-          distribution: 'adopt'
+          distribution: 'temurin'
           cache: 'gradle'
+      # gradle.properties points to a JDK on a Windows machine; the command line takes precedence over it
       - name: Gradle Build
-        run: gradle shadowJar --parallel
-      - name: Auto Release
-        uses: "marvinpinto/action-automatic-releases@latest"
+        run: bash ./gradlew -Dorg.gradle.java.home="$JAVA_HOME" shadowJar
+      - name: Read version
+        id: version
+        run: |
+          version="$(bash ./gradlew -Dorg.gradle.java.home="$JAVA_HOME" -q printVersion | tail -n 1)"
+          test -f "build/libs/pickpack-$version.jar"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Upload jar
+        uses: actions/upload-artifact@v7
         with:
-          repo_token: "${{ secrets.GITHUB_TOKEN }}"
-          automatic_release_tag: "latest"
-          prerelease: false
-          title: "Build"
-          files: |
-            build/libs/pickpack-*.jar
+          name: pickpack
+          path: build/libs/pickpack-${{ steps.version.outputs.version }}.jar
+          if-no-files-found: error
+
+  # Publishes a release the first time a version reaches master. To release, change the version in build.gradle.
+  release:
+    name: Release
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    concurrency: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - name: Download jar
+        uses: actions/download-artifact@v8
+        with:
+          name: pickpack
+      - name: Publish release
+        run: |
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            echo "$VERSION is already released, nothing to do."
+          else
+            gh release create "$VERSION" "pickpack-$VERSION.jar" --title "$VERSION" --target "$GITHUB_SHA" --generate-notes
+          fi

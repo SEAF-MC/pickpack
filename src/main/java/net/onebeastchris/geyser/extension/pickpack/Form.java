@@ -3,37 +3,39 @@ package net.onebeastchris.geyser.extension.pickpack;
 import net.onebeastchris.geyser.extension.pickpack.util.LanguageManager;
 import net.onebeastchris.geyser.extension.pickpack.util.PackEntry;
 import net.onebeastchris.geyser.extension.pickpack.util.SubPack;
+import org.geysermc.cumulus.form.CustomForm;
 import org.geysermc.cumulus.form.SimpleForm;
+import org.geysermc.cumulus.util.FormImage;
 import org.geysermc.geyser.api.connection.GeyserConnection;
 import org.geysermc.geyser.api.pack.ResourcePackManifest;
 import org.geysermc.geyser.session.GeyserSession;
 import org.geysermc.geyser.text.ChatColor;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 import static net.onebeastchris.geyser.extension.pickpack.PickPack.config;
 import static net.onebeastchris.geyser.extension.pickpack.PickPack.loader;
 import static net.onebeastchris.geyser.extension.pickpack.PickPack.storage;
 
 public class Form {
-    private final String lang;
     private final GeyserConnection connection;
+    private final String lang;
+    private final String xuid;
     private boolean changesMade = false;
 
     public Form(GeyserConnection connection) {
         this.connection = connection;
         this.lang = connection.locale();
-    }
-
-    public Form(GeyserConnection connection, boolean changesMade) {
-        this.connection = connection;
-        this.lang = connection.locale();
-        this.changesMade = changesMade;
+        this.xuid = connection.xuid();
     }
 
     public void send(String... args) {
         if (args != null && args.length > 0) {
-            switch (args[0].toLowerCase()) {
+            switch (args[0].toLowerCase(Locale.ROOT)) {
                 case "settings", "setting" -> {
                     settingsForm();
                     return;
@@ -48,243 +50,131 @@ public class Form {
     }
 
     public void sendMenu() {
-        String xuid = connection.xuid();
         List<PackEntry> selectedEntries = storage.getPackEntries(xuid);
         Set<String> selectedUuids = new HashSet<>();
-        for (PackEntry e : selectedEntries) {
-            selectedUuids.add(e.uuid());
-        }
 
-        SimpleForm.Builder form = SimpleForm.builder()
-                .title(LanguageManager.getLocaleString(lang, "main.menu.title"));
-
-        List<Runnable> buttonActions = new ArrayList<>();
+        ButtonForm form = new ButtonForm(translate("main.menu.title"));
 
         // Section 1: Selected Packs
-        form.button("\u00A7l" + LanguageManager.getLocaleString(lang, "pack.selected.title") + "\u00A7r");
-        buttonActions.add(this::sendMenu);
-
+        form.button("\u00A7l" + translate("pack.selected.title") + "\u00A7r", this::sendMenu);
         for (int i = 0; i < selectedEntries.size(); i++) {
             PackEntry entry = selectedEntries.get(i);
-            String name = getPackName(entry.uuid());
-            String subpackTag = "";
+            String uuid = entry.uuid();
+            selectedUuids.add(uuid);
+
+            String name = getPackName(uuid);
             if (!entry.subpack().isEmpty()) {
-                subpackTag = " \u00A77[" + getSubpackDisplayName(entry.uuid(), entry.subpack()) + "]\u00A7r";
+                name += " \u00A77[" + getSubpackDisplayName(uuid, entry.subpack()) + "]\u00A7r";
             }
-            form.button(name + subpackTag);
-            final int pos = i;
-            buttonActions.add(() -> packManagerMenu(entry.uuid(), true, pos, selectedEntries.size()));
+            boolean first = i == 0;
+            boolean last = i == selectedEntries.size() - 1;
+            form.button(name, () -> selectedPackMenu(uuid, first, last));
         }
 
         // Section 2: Available Packs
-        form.button("\u00A7l" + LanguageManager.getLocaleString(lang, "pack.available.title") + "\u00A7r");
-        buttonActions.add(this::sendMenu);
-
-        for (Map.Entry<String, ResourcePackManifest> packEntry : loader.PACKS_INFO.entrySet()) {
-            if (!selectedUuids.contains(packEntry.getKey())) {
-                String name = packEntry.getValue().header().name();
-                form.button(name);
-                final String uuid = packEntry.getKey();
-                buttonActions.add(() -> packManagerMenu(uuid, false, -1, selectedEntries.size()));
+        form.button("\u00A7l" + translate("pack.available.title") + "\u00A7r", this::sendMenu);
+        for (String uuid : loader.getPackIds()) {
+            if (!selectedUuids.contains(uuid)) {
+                form.button(getPackName(uuid), () -> availablePackMenu(uuid));
             }
         }
 
         // Settings button in bold style like "Selected Packs" and "Available Packs"
-        form.button("\u00A7l" + LanguageManager.getLocaleString(lang, "main.menu.settings") + "\u00A7r");
-        buttonActions.add(this::settingsForm);
+        form.button("\u00A7l" + translate("main.menu.settings") + "\u00A7r", this::settingsForm);
 
         // Section 3: Reset all to default button (in red at the bottom)
-        form.button("\u00A7c" + LanguageManager.getLocaleString(lang, "main.menu.reset") + "\u00A7r");
-        buttonActions.add(this::resetConfirmForm);
+        form.button("\u00A7c" + translate("main.menu.reset") + "\u00A7r", this::resetConfirmForm);
 
         // When closed or dismissed with 'X', auto-reload if changes were made and auto-reload is enabled
-        form.closedOrInvalidResultHandler((simpleForm, response) -> onMainMenuClosed(xuid));
-
-        form.validResultHandler((simpleForm, response) -> {
-            int clicked = response.clickedButtonId();
-            if (clicked >= 0 && clicked < buttonActions.size()) {
-                buttonActions.get(clicked).run();
-            } else {
-                onMainMenuClosed(xuid);
-            }
-        });
-
-        connection.sendForm(form.build());
+        form.send(this::onMainMenuClosed);
     }
 
-    private void onMainMenuClosed(String xuid) {
+    private void onMainMenuClosed() {
         if (changesMade) {
             if (storage.useTransferPacket(xuid)) {
-                GeyserSession session = (GeyserSession) connection;
-                session.transfer(config.address(), config.port());
+                reconnect();
             } else {
-                connection.sendMessage(LanguageManager.getLocaleString(lang, "changes.saved.reconnect"));
+                connection.sendMessage(translate("changes.saved.reconnect"));
             }
         }
     }
 
-    public void packManagerMenu(String uuid, boolean isSelected, int pos, int totalSelected) {
-        String xuid = connection.xuid();
-        String name = getPackName(uuid);
-        String description = getPackDescription(uuid);
-        boolean showDesc = storage.showPackDescription(xuid);
-
-        SimpleForm.Builder form = SimpleForm.builder().title(name);
-
-        StringBuilder info = new StringBuilder();
-        if (showDesc && !description.isEmpty()) {
-            info.append(ChatColor.ITALIC).append(description).append(ChatColor.RESET).append("\n\n");
-        }
-        ResourcePackManifest manifest = loader.PACKS_INFO.get(uuid);
-        if (manifest != null && manifest.header() != null) {
-            info.append("Version: ").append(manifest.header().version()).append("\n");
-        }
-
-        if (isSelected && loader.hasSubpacks(uuid)) {
-            String currentSubpack = storage.getSelectedSubpack(xuid, uuid);
-            info.append("Subpack: ").append(getSubpackDisplayName(uuid, currentSubpack)).append("\n");
-        }
-        form.content(info.toString());
-
-        List<Runnable> buttonActions = new ArrayList<>();
-
-        if (!isSelected) {
-            // Select pack button
-            form.button(LanguageManager.getLocaleString(lang, "pack.action.select"),
-                    org.geysermc.cumulus.util.FormImage.Type.PATH, "textures/ui/plus.png");
-            buttonActions.add(() -> {
-                changesMade = true;
-                List<PackEntry> current = new ArrayList<>(storage.getPackEntries(xuid));
-                current.add(0, new PackEntry(uuid, ""));
-                storage.setPackEntries(xuid, current).thenRun(this::sendMenu);
-            });
-        } else {
-            // Move Up (if not first)
-            if (pos > 0) {
-                form.button(LanguageManager.getLocaleString(lang, "pack.action.move_up"),
-                        org.geysermc.cumulus.util.FormImage.Type.PATH, "textures/ui/up_arrow.png");
-                buttonActions.add(() -> {
-                    changesMade = true;
-                    storage.movePack(xuid, pos, pos - 1).thenRun(this::sendMenu);
-                });
-            }
-
-            // Remove button
-            form.button(LanguageManager.getLocaleString(lang, "pack.action.remove"),
-                    org.geysermc.cumulus.util.FormImage.Type.PATH, "textures/ui/minus.png");
-            buttonActions.add(() -> {
-                changesMade = true;
-                List<PackEntry> current = new ArrayList<>(storage.getPackEntries(xuid));
-                if (pos >= 0 && pos < current.size()) {
-                    current.remove(pos);
-                    storage.setPackEntries(xuid, current).thenRun(this::sendMenu);
-                }
-            });
-
-            // Move Down (if not last)
-            if (pos < totalSelected - 1) {
-                form.button(LanguageManager.getLocaleString(lang, "pack.action.move_down"),
-                        org.geysermc.cumulus.util.FormImage.Type.PATH, "textures/ui/down_arrow.png");
-                buttonActions.add(() -> {
-                    changesMade = true;
-                    storage.movePack(xuid, pos, pos + 1).thenRun(this::sendMenu);
-                });
-            }
-
-            // Subpack configuration button (if applicable)
-            if (loader.hasSubpacks(uuid)) {
-                form.button(LanguageManager.getLocaleString(lang, "pack.action.change_subpack"),
-                        org.geysermc.cumulus.util.FormImage.Type.PATH, "textures/ui/settings_glyph_color_2x.png");
-                buttonActions.add(() -> subpackPage(uuid));
-            }
-        }
-
-        // Back button
-        form.button(LanguageManager.getLocaleString(lang, "pack.details.back"));
-        buttonActions.add(this::sendMenu);
-
-        form.closedOrInvalidResultHandler((simpleForm, response) -> sendMenu());
-
-        form.validResultHandler((simpleForm, response) -> {
-            int clicked = response.clickedButtonId();
-            if (clicked >= 0 && clicked < buttonActions.size()) {
-                buttonActions.get(clicked).run();
-            } else {
-                sendMenu();
-            }
-        });
-
-        connection.sendForm(form.build());
+    private void reconnect() {
+        ((GeyserSession) connection).transfer(config.address(), config.port());
     }
 
-    public void subpackPage(String uuid) {
-        String xuid = connection.xuid();
-        String name = getPackName(uuid);
-        String description = getPackDescription(uuid);
+    private void availablePackMenu(String uuid) {
+        ButtonForm form = new ButtonForm(getPackName(uuid));
+        form.content(getPackInfo(uuid));
+
+        form.button(translate("pack.action.select"), "textures/ui/plus.png",
+                () -> applyChange(storage.addPack(xuid, uuid)));
+
+        form.button(translate("pack.details.back"), this::sendMenu);
+        form.send(this::sendMenu);
+    }
+
+    private void selectedPackMenu(String uuid, boolean first, boolean last) {
+        boolean hasSubpacks = !loader.getSubpacks(uuid).isEmpty();
+
+        ButtonForm form = new ButtonForm(getPackName(uuid));
+        String info = getPackInfo(uuid);
+        if (hasSubpacks) {
+            info += "Subpack: " + getSubpackDisplayName(uuid, storage.getSelectedSubpack(xuid, uuid)) + "\n";
+        }
+        form.content(info);
+
+        if (!first) {
+            form.button(translate("pack.action.move_up"), "textures/ui/up_arrow.png",
+                    () -> applyChange(storage.movePack(xuid, uuid, -1)));
+        }
+
+        form.button(translate("pack.action.remove"), "textures/ui/minus.png",
+                () -> applyChange(storage.removePack(xuid, uuid)));
+
+        if (!last) {
+            form.button(translate("pack.action.move_down"), "textures/ui/down_arrow.png",
+                    () -> applyChange(storage.movePack(xuid, uuid, 1)));
+        }
+
+        // Subpack configuration button (if applicable)
+        if (hasSubpacks) {
+            form.button(translate("pack.action.change_subpack"), "textures/ui/settings_glyph_color_2x.png",
+                    () -> subpackPage(uuid));
+        }
+
+        form.button(translate("pack.details.back"), this::sendMenu);
+        form.send(this::sendMenu);
+    }
+
+    private void subpackPage(String uuid) {
         String currentSubpack = storage.getSelectedSubpack(xuid, uuid);
-        List<SubPack> subpacks = loader.getSubpacks(uuid);
 
-        SimpleForm.Builder form = SimpleForm.builder()
-                .title(String.format(LanguageManager.getLocaleString(lang, "subpack.form.title"), name));
-
-        StringBuilder content = new StringBuilder();
-        if (!description.isEmpty()) {
-            content.append(ChatColor.ITALIC).append(description).append(ChatColor.RESET).append("\n\n");
-        }
-        content.append(String.format(LanguageManager.getLocaleString(lang, "pack.details.current_subpack"),
-                getSubpackDisplayName(uuid, currentSubpack)));
-        content.append("\n").append(LanguageManager.getLocaleString(lang, "pack.details.select_subpack"));
-        form.content(content.toString());
-
-        List<Runnable> actions = new ArrayList<>();
+        ButtonForm form = new ButtonForm(String.format(translate("subpack.form.title"), getPackName(uuid)));
+        form.content(getPackDescription(uuid)
+                + String.format(translate("pack.details.current_subpack"), getSubpackDisplayName(uuid, currentSubpack))
+                + "\n" + translate("pack.details.select_subpack"));
 
         // Option 0: Default/None
-        boolean isDefaultActive = currentSubpack.isEmpty();
-        String defaultLabel = LanguageManager.getLocaleString(lang, "subpack.default");
-        form.button(isDefaultActive ? String.format(LanguageManager.getLocaleString(lang, "subpack.active"), defaultLabel) : defaultLabel);
-        actions.add(() -> {
-            changesMade = true;
-            storage.setPackSubpack(xuid, uuid, "").thenRun(this::sendMenu);
-        });
+        form.button(subpackLabel(translate("subpack.default"), currentSubpack.isEmpty()),
+                () -> applyChange(storage.setPackSubpack(xuid, uuid, "")));
 
-        for (SubPack sp : subpacks) {
-            boolean isActive = sp.folderName().equalsIgnoreCase(currentSubpack);
-            String btnText = isActive ? String.format(LanguageManager.getLocaleString(lang, "subpack.active"), sp.name()) : sp.name();
-            form.button(btnText);
-            actions.add(() -> {
-                changesMade = true;
-                storage.setPackSubpack(xuid, uuid, sp.folderName()).thenRun(this::sendMenu);
-            });
+        for (SubPack subpack : loader.getSubpacks(uuid)) {
+            form.button(subpackLabel(subpack.name(), subpack.folderName().equalsIgnoreCase(currentSubpack)),
+                    () -> applyChange(storage.setPackSubpack(xuid, uuid, subpack.folderName())));
         }
 
-        form.button(LanguageManager.getLocaleString(lang, "pack.details.back"));
-        actions.add(this::sendMenu);
-
-        form.closedOrInvalidResultHandler((simpleForm, response) -> sendMenu());
-
-        form.validResultHandler((simpleForm, response) -> {
-            int clicked = response.clickedButtonId();
-            if (clicked >= 0 && clicked < actions.size()) {
-                actions.get(clicked).run();
-            } else {
-                sendMenu();
-            }
-        });
-
-        connection.sendForm(form.build());
+        form.button(translate("pack.details.back"), this::sendMenu);
+        form.send(this::sendMenu);
     }
 
     public void settingsForm() {
-        String xuid = connection.xuid();
-        boolean showDesc = storage.showPackDescription(xuid);
-        boolean autoReload = storage.useTransferPacket(xuid);
-
-        org.geysermc.cumulus.form.CustomForm.Builder form = org.geysermc.cumulus.form.CustomForm.builder()
-                .title(LanguageManager.getLocaleString(lang, "settings.form.title"))
-                .label(LanguageManager.getLocaleString(lang, "settings.description.info"))
-                .toggle(LanguageManager.getLocaleString(lang, "settings.description.name"), showDesc)
-                .label(LanguageManager.getLocaleString(lang, "settings.reload.info"))
-                .toggle(LanguageManager.getLocaleString(lang, "settings.reload.name"), autoReload);
+        CustomForm.Builder form = CustomForm.builder()
+                .title(translate("settings.form.title"))
+                .label(translate("settings.description.info"))
+                .toggle(translate("settings.description.name"), storage.showPackDescription(xuid))
+                .label(translate("settings.reload.info"))
+                .toggle(translate("settings.reload.name"), storage.useTransferPacket(xuid));
 
         form.closedOrInvalidResultHandler((customForm, response) -> sendMenu());
 
@@ -294,11 +184,7 @@ public class Form {
             // Index 1: toggle (show pack descriptions)
             // Index 2: label (reload info)
             // Index 3: toggle (automatically reload packs)
-            boolean newShowDesc = response.asToggle(1);
-            boolean newAutoReload = response.asToggle(3);
-
-            storage.setShowPackDescription(xuid, newShowDesc);
-            storage.setUseTransferPacket(xuid, newAutoReload);
+            storage.setSettings(xuid, response.asToggle(1), response.asToggle(3));
             sendMenu();
         });
 
@@ -306,68 +192,96 @@ public class Form {
     }
 
     public void resetConfirmForm() {
-        String xuid = connection.xuid();
-        SimpleForm.Builder form = SimpleForm.builder()
-                .title(LanguageManager.getLocaleString(lang, "reset.confirm.title"))
-                .content(LanguageManager.getLocaleString(lang, "reset.confirm.content"));
+        ButtonForm form = new ButtonForm(translate("reset.confirm.title"));
+        form.content(translate("reset.confirm.content"));
 
-        List<Runnable> actions = new ArrayList<>();
-
-        // Confirm button
-        form.button("\u00A7a" + LanguageManager.getLocaleString(lang, "reset.confirm.yes") + "\u00A7r");
-        actions.add(() -> {
+        form.button("\u00A7a" + translate("reset.confirm.yes") + "\u00A7r", () -> {
+            storage.reset(xuid);
             changesMade = true;
-            storage.reset(xuid).thenRun(() -> {
-                connection.sendMessage(LanguageManager.getLocaleString(lang, "reset.success"));
-                if (storage.useTransferPacket(xuid)) {
-                    GeyserSession session = (GeyserSession) connection;
-                    session.transfer(config.address(), config.port());
-                } else {
-                    sendMenu();
-                }
-            });
-        });
-
-        // Cancel button
-        form.button("\u00A7c" + LanguageManager.getLocaleString(lang, "reset.confirm.cancel") + "\u00A7r");
-        actions.add(this::sendMenu);
-
-        form.closedOrInvalidResultHandler((simpleForm, response) -> sendMenu());
-
-        form.validResultHandler((simpleForm, response) -> {
-            int clicked = response.clickedButtonId();
-            if (clicked >= 0 && clicked < actions.size()) {
-                actions.get(clicked).run();
+            connection.sendMessage(translate("reset.success"));
+            if (storage.useTransferPacket(xuid)) {
+                reconnect();
+            } else {
+                sendMenu();
             }
         });
 
-        connection.sendForm(form.build());
+        form.button("\u00A7c" + translate("reset.confirm.cancel") + "\u00A7r", this::sendMenu);
+        form.send(this::sendMenu);
+    }
+
+    // Goes back to the menu, and remembers whether the player has to reconnect after closing it
+    private void applyChange(boolean changed) {
+        changesMade |= changed;
+        sendMenu();
+    }
+
+    private String translate(String key) {
+        return LanguageManager.getLocaleString(lang, key);
+    }
+
+    private String subpackLabel(String name, boolean active) {
+        return active ? String.format(translate("subpack.active"), name) : name;
     }
 
     private String getPackName(String uuid) {
-        ResourcePackManifest manifest = loader.PACKS_INFO.get(uuid);
-        if (manifest != null && manifest.header() != null) {
-            return manifest.header().name();
-        }
-        return uuid;
+        ResourcePackManifest.Header header = loader.getHeader(uuid);
+        return header != null ? header.name() : uuid;
     }
 
+    private String getPackInfo(String uuid) {
+        ResourcePackManifest.Header header = loader.getHeader(uuid);
+        return getPackDescription(uuid) + (header != null ? "Version: " + header.version() + "\n" : "");
+    }
+
+    // The description including spacing, or nothing if there is none, or the player doesn't want to see it
     private String getPackDescription(String uuid) {
-        ResourcePackManifest manifest = loader.PACKS_INFO.get(uuid);
-        if (manifest != null && manifest.header() != null && manifest.header().description() != null) {
-            return manifest.header().description();
+        ResourcePackManifest.Header header = loader.getHeader(uuid);
+        if (header == null || header.description() == null || header.description().isEmpty()
+                || !storage.showPackDescription(xuid)) {
+            return "";
         }
-        return "";
+        return ChatColor.ITALIC + header.description() + ChatColor.RESET + "\n\n";
     }
 
     private String getSubpackDisplayName(String uuid, String folderName) {
-        if (folderName == null || folderName.isEmpty()) {
-            return LanguageManager.getLocaleString(lang, "subpack.none");
+        if (folderName.isEmpty()) {
+            return translate("subpack.none");
         }
-        SubPack sp = loader.getSubpack(uuid, folderName);
-        if (sp != null) {
-            return sp.name();
+        SubPack subpack = loader.getSubpack(uuid, folderName);
+        return subpack != null ? subpack.name() : folderName;
+    }
+
+    /**
+     * A simple form where every button has its own action.
+     */
+    private class ButtonForm {
+        private final SimpleForm.Builder builder = SimpleForm.builder();
+        private final List<Runnable> actions = new ArrayList<>();
+
+        private ButtonForm(String title) {
+            builder.title(title);
         }
-        return folderName;
+
+        private void content(String content) {
+            builder.content(content);
+        }
+
+        private void button(String text, Runnable action) {
+            builder.button(text);
+            actions.add(action);
+        }
+
+        private void button(String text, String texture, Runnable action) {
+            builder.button(text, FormImage.Type.PATH, texture);
+            actions.add(action);
+        }
+
+        private void send(Runnable onClose) {
+            builder.closedOrInvalidResultHandler((form, response) -> onClose.run());
+            // Cumulus only accepts IDs of buttons that exist
+            builder.validResultHandler((form, response) -> actions.get(response.clickedButtonId()).run());
+            connection.sendForm(builder.build());
+        }
     }
 }

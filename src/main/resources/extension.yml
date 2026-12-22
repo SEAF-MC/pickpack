@@ -2,5 +2,5 @@ id: pickpack
 name: PickPack
 main: net.onebeastchris.geyser.extension.pickpack.PickPack
 api: 2.4.1
-version: 1.4.0
+version: ${version}
 authors: [onebeastchris]

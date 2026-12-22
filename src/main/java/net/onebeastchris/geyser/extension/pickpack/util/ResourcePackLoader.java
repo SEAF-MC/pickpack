@@ -1,5 +1,6 @@
 package net.onebeastchris.geyser.extension.pickpack.util;
 
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -8,24 +9,39 @@ import org.geysermc.geyser.api.pack.ResourcePack;
 import org.geysermc.geyser.api.pack.ResourcePackManifest;
 
 import java.io.File;
-import java.io.FileInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 import static net.onebeastchris.geyser.extension.pickpack.PickPack.logger;
 
 public class ResourcePackLoader {
-    public Map<String, ResourcePack> DEFAULT = new HashMap<>();
-    public Map<String, ResourcePack> OPTIONAL = new HashMap<>();
-    public final Map<String, ResourcePackManifest> PACKS_INFO = new HashMap<>();
-    public final Map<String, List<SubPack>> PACK_SUBPACKS = new HashMap<>();
+    private static final String MANIFEST = "manifest.json";
+
+    // Bedrock allows comments in manifests, and so does Geyser
+    private static final ObjectMapper MAPPER = new ObjectMapper().enable(JsonParser.Feature.ALLOW_COMMENTS);
 
     private final Path optionalPacksPath;
     private final Path defaultPacksPath;
-    private final ObjectMapper mapper = new ObjectMapper();
+
+    // Swapped as a whole on reload, so players that join meanwhile still get the previous packs
+    private volatile Packs packs = new Packs(Map.of(), List.of());
+
+    private record Packs(Map<String, LoadedPack> byId, List<PackEntry> defaultEntries) {
+    }
+
+    private record LoadedPack(ResourcePack pack, List<SubPack> subpacks) {
+    }
 
     public ResourcePackLoader(Path optionalPacksPath, Path defaultPacksPath) {
         this.optionalPacksPath = optionalPacksPath;
@@ -33,37 +49,46 @@ public class ResourcePackLoader {
         loadPacks();
     }
 
-    public void reload() {
-        OPTIONAL.clear();
-        DEFAULT.clear();
-        PACKS_INFO.clear();
-        PACK_SUBPACKS.clear();
-        loadPacks();
+    public void loadPacks() {
+        Map<String, LoadedPack> optionalPacks = loadFromFolder(optionalPacksPath);
+        Map<String, LoadedPack> defaultPacks = loadFromFolder(defaultPacksPath);
+
+        // Default packs win if a pack is in both folders
+        Map<String, LoadedPack> all = new HashMap<>(optionalPacks);
+        all.putAll(defaultPacks);
+        packs = new Packs(Collections.unmodifiableMap(all), defaultPacks.keySet().stream().map(PackEntry::new).toList());
+
+        logger.info("Loaded " + defaultPacks.size() + " default packs!");
+        logger.info("Loaded " + optionalPacks.size() + " optional packs!");
     }
 
-    public void loadPacks() {
-        try {
-            OPTIONAL = loadFromFolder(optionalPacksPath);
-            DEFAULT = loadFromFolder(defaultPacksPath);
+    /**
+     * Gets the UUIDs of all default and optional packs.
+     */
+    public Iterable<String> getPackIds() {
+        return packs.byId().keySet();
+    }
 
-            logger.info("Loaded " + DEFAULT.size() + " default packs!");
-            logger.info("Loaded " + OPTIONAL.size() + " optional packs!");
-        } catch (Exception e) {
-            logger.error("Failed to load packs due to: " + (e.getMessage() != null ? e.getMessage() : e));
-        }
+    /**
+     * Gets the selection of players that have not picked packs themselves.
+     */
+    public List<PackEntry> getDefaultEntries() {
+        return packs.defaultEntries();
     }
 
     public @Nullable ResourcePack getPack(String packId) {
-        return DEFAULT.getOrDefault(packId, OPTIONAL.get(packId));
+        LoadedPack loaded = packs.byId().get(packId);
+        return loaded == null ? null : loaded.pack();
+    }
+
+    public ResourcePackManifest.@Nullable Header getHeader(String packId) {
+        ResourcePack pack = getPack(packId);
+        return pack == null ? null : pack.manifest().header();
     }
 
     public List<SubPack> getSubpacks(String packId) {
-        return PACK_SUBPACKS.getOrDefault(packId, Collections.emptyList());
-    }
-
-    public boolean hasSubpacks(String packId) {
-        List<SubPack> subpacks = PACK_SUBPACKS.get(packId);
-        return subpacks != null && !subpacks.isEmpty();
+        LoadedPack loaded = packs.byId().get(packId);
+        return loaded == null ? List.of() : loaded.subpacks();
     }
 
     public @Nullable SubPack getSubpack(String packId, String folderName) {
@@ -75,18 +100,20 @@ public class ResourcePackLoader {
         return null;
     }
 
-    public HashMap<String, ResourcePack> loadFromFolder(Path path) {
-        HashMap<String, ResourcePack> packs = new HashMap<>();
+    private static Map<String, LoadedPack> loadFromFolder(Path path) {
+        Map<String, LoadedPack> loaded = new HashMap<>();
 
-        for (File file : Objects.requireNonNull(path.toFile().listFiles())) {
+        File[] files = path.toFile().listFiles();
+        if (files == null) {
+            logger.error("Failed to load packs: could not list the files in " + path);
+            return loaded;
+        }
+
+        for (File file : files) {
             try {
                 ResourcePack pack = ResourcePack.create(PackCodec.path(file.toPath()));
-                String uuid = pack.manifest().header().uuid().toString();
-                packs.put(uuid, pack);
-                PACKS_INFO.put(uuid, pack.manifest());
-
                 List<SubPack> subpacks = parseSubpacks(file);
-                PACK_SUBPACKS.put(uuid, subpacks);
+                loaded.put(pack.manifest().header().uuid().toString(), new LoadedPack(pack, subpacks));
                 if (!subpacks.isEmpty()) {
                     logger.debug("Found " + subpacks.size() + " subpacks in " + file.getName());
                 }
@@ -97,60 +124,59 @@ public class ResourcePackLoader {
                 }
             }
         }
-        return packs;
+        return loaded;
     }
 
-    private List<SubPack> parseSubpacks(File file) {
-        List<SubPack> list = new ArrayList<>();
+    private static List<SubPack> parseSubpacks(File file) {
         try {
             if (file.isDirectory()) {
-                File manifest = new File(file, "manifest.json");
-                if (manifest.exists()) {
-                    try (InputStream is = new FileInputStream(manifest)) {
-                        readSubpacksJson(is, list);
+                Path manifest = file.toPath().resolve(MANIFEST);
+                if (Files.exists(manifest)) {
+                    try (InputStream is = Files.newInputStream(manifest)) {
+                        return readSubpacks(is);
                     }
                 }
-            } else {
-                try (ZipFile zipFile = new ZipFile(file)) {
-                    ZipEntry entry = zipFile.getEntry("manifest.json");
-                    if (entry == null) {
-                        Enumeration<? extends ZipEntry> entries = zipFile.entries();
-                        while (entries.hasMoreElements()) {
-                            ZipEntry e = entries.nextElement();
-                            if (e.getName().equalsIgnoreCase("manifest.json")) {
-                                entry = e;
-                                break;
-                            }
-                        }
-                    }
-                    if (entry != null) {
-                        try (InputStream is = zipFile.getInputStream(entry)) {
-                            readSubpacksJson(is, list);
-                        }
+                return List.of();
+            }
+
+            try (ZipFile zipFile = new ZipFile(file)) {
+                ZipEntry entry = findManifest(zipFile);
+                if (entry != null) {
+                    try (InputStream is = zipFile.getInputStream(entry)) {
+                        return readSubpacks(is);
                     }
                 }
             }
         } catch (Exception e) {
             logger.debug("Could not read subpacks from " + file.getName() + ": " + e.getMessage());
         }
-        return list;
+        return List.of();
     }
 
-    private void readSubpacksJson(InputStream is, List<SubPack> list) {
-        try {
-            JsonNode root = mapper.readTree(is);
-            if (root.has("subpacks") && root.get("subpacks").isArray()) {
-                for (JsonNode node : root.get("subpacks")) {
-                    String folderName = node.path("folder_name").asText("");
-                    String name = node.path("name").asText(folderName);
-                    int memoryTier = node.path("memory_tier").asInt(1);
-                    if (!folderName.isEmpty()) {
-                        list.add(new SubPack(folderName, name, memoryTier));
-                    }
-                }
-            }
-        } catch (Exception e) {
-            logger.debug("Failed parsing manifest json: " + e.getMessage());
+    // Geyser also accepts packs where everything is in a sub-folder; the outermost manifest is the one of the pack
+    private static @Nullable ZipEntry findManifest(ZipFile zipFile) {
+        ZipEntry root = zipFile.getEntry(MANIFEST);
+        if (root != null) {
+            return root;
         }
+        return zipFile.stream()
+                .filter(entry -> {
+                    String name = entry.getName().toLowerCase(Locale.ROOT);
+                    return name.equals(MANIFEST) || name.endsWith("/" + MANIFEST);
+                })
+                .min(Comparator.comparingInt(entry -> entry.getName().length()))
+                .orElse(null);
+    }
+
+    private static List<SubPack> readSubpacks(InputStream is) throws IOException {
+        List<SubPack> subpacks = new ArrayList<>();
+        // Iterating is a no-op if there are no subpacks
+        for (JsonNode node : MAPPER.readTree(is).path("subpacks")) {
+            String folderName = node.path("folder_name").asText("");
+            if (!folderName.isEmpty()) {
+                subpacks.add(new SubPack(folderName, node.path("name").asText(folderName), node.path("memory_tier").asInt(1)));
+            }
+        }
+        return List.copyOf(subpacks);
     }
 }
